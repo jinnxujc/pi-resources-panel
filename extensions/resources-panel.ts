@@ -3,11 +3,21 @@
  *
  * 面板顶部是 pi 的 logo 与版本号，下面按分区列资源：
  *   提示词  /review、/commit …（带 description）
- *   技能    只列名字，不显示 description
+ *   技能    左：技能名  右：调用次数（见下方「技能缓存」）
  *   MCP     docs ✓ 3 tools · stdio / jira ✗ 0 tools · http
  *   上下文   AGENTS.md·CLAUDE.md（含祖先目录），带大小
  *   系统     SYSTEM.md / APPEND_SYSTEM.md，带大小；另显提示词总字符数与段数
- *   工具   当前激活的工具名
+ *   工具    当前激活的工具名，右侧标注来源（builtin / extension / mcp）
+ *   扩展    当前加载的 extension（user / project / package / cli）
+ *
+ * 所有分区都是「左对齐名称 + 右对齐说明」的同一套列线，说明不再落到下一行。
+ *
+ * 技能缓存（build 用 token，用的时候不用 token）：
+ *   技能第一次被 /skill:name 或 read 命中时正常注入完整指令，并记录≈token 成本；
+ *   同一会话内再次调用只注入一行指针（约三十 token），不再重复塞 SKILL.md；
+ *   会话被压缩（compaction）后缓存失效，下一次调用重新注入。
+ *
+ * 键盘：编辑器为空时按 ← 进入面板 → ↑↓ 移动 → Enter 看详情 → Esc/→ 回编辑器。
  *
  * 命令：
  *   /panel              查看当前模式
@@ -18,19 +28,21 @@
  *   /panel refresh      立即重扫
  *   /panel width         查看当前栏宽
  *   /panel width 20      把栏宽设为 20 列（16–48，默认 26）
+ *   /panel reset        清空技能调用次数与节省统计
  *
  * dock 的实现：fullscreen 下 TUI 是 ViewportTUI，用 setLayoutRoot() 把
  * 原来的布局根（transcript + 输入区）包进 HStack 的右半边，左边自己画全高栏。
  * 非 fullscreen（regular）降级为 rail。
  *
  * 模式会存到 <agentDir>/resources-panel.json，重启后保持。
+ * 技能统计会存到 <agentDir>/resources-panel-stats.json。
  *
  * 注意：数据来自 pi.getCommands() / pi.getAllTools() / pi.getMcpServers() 这类
- * 真实运行时接口，再加少量目录扫描；没有公开 API 能枚举"已加载资源"，所以
- * 上下文文件那一行是扫出来的。
+ * 真实运行时接口，再加少量目录扫描；没有公开 API 能枚举"已加载资源"和"已加载扩展"，
+ * 所以上下文文件、扩展那一节是扫出来的。
  */
-import { existsSync, statSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { existsSync, readdirSync, statSync, writeFileSync, readFileSync, realpathSync } from "node:fs";
+import { join, dirname, basename } from "node:path";
 import { homedir } from "node:os";
 import {
 	CustomEditor,
@@ -43,17 +55,24 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { HStack } from "@earendil-works/pi-tui";
 import type { Component, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 type Mode = "dock" | "rail" | "widget" | "off";
 
 const WIDGET_KEY = "resources-panel";
 const STATE_FILE = () => join(getAgentDir(), "resources-panel.json");
+const STATS_FILE = () => join(getAgentDir(), "resources-panel-stats.json");
 
-// 栏宽（列）。默认比原来（30–56 列、约 30% 屏宽）窄不少，可按需再调。
-const DEFAULT_WIDTH = 26;
+// 栏宽（列）。左右两列要对齐，太窄会让说明只剩下半截省略号，默认给到 32。
+const DEFAULT_WIDTH = 32;
 const MIN_WIDTH = 16;
 const MAX_WIDTH = 48;
+// 没有传入真实栏宽时（widget 头部、单元测试）用的对齐基准
+const FALLBACK_WIDTH = 40;
+// 面板里说明列的右边界距离，至少留一列空隙
+const MIN_GAP = 2;
+// 说明列可用宽度少于这个值就干脆不显示，别只留一个「bu…」
+const MIN_NOTE_WIDTH = 7;
 
 function clampWidth(width: number): number {
 	return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(width)));
@@ -61,10 +80,12 @@ function clampWidth(width: number): number {
 
 const CONTEXT_NAMES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 const SYSTEM_NAMES = ["SYSTEM.md", "APPEND_SYSTEM.md"];
+const EXTENSION_FILE = /\.(ts|tsx|js|mjs|cjs)$/i;
 
 interface NamedEntry {
 	name: string;
 	description?: string;
+	path?: string;
 }
 
 interface McpEntry {
@@ -79,14 +100,45 @@ interface FileEntry {
 	size: number;
 }
 
+interface ToolEntry {
+	name: string;
+	source: string;
+	description?: string;
+}
+
+type ExtensionKind = "user" | "project" | "package" | "cli";
+
+interface ExtensionEntry {
+	name: string;
+	kind: ExtensionKind;
+	path?: string;
+	files?: string[];
+}
+
+interface SkillEntry extends NamedEntry {
+	/** SKILL.md 的文件大小（字节），用来估算首次注入的 token */
+	size: number;
+	/** 首次注入的 token 估算值 */
+	firstTokens: number;
+}
+
+/** 每个技能的累计统计，跨会话保存 */
+interface SkillStat {
+	calls: number;
+	saved: number;
+}
+
+type SkillStats = Record<string, SkillStat>;
+
 interface Snapshot {
 	prompts: NamedEntry[];
-	skills: NamedEntry[];
+	skills: SkillEntry[];
 	mcp: McpEntry[];
 	contextFiles: FileEntry[];
 	systemFiles: FileEntry[];
-	toolNames: string[];
+	tools: ToolEntry[];
 	toolCount: number;
+	extensions: ExtensionEntry[];
 	promptChars: number;
 	promptSections: string[];
 	error?: string;
@@ -98,8 +150,9 @@ const EMPTY: Snapshot = {
 	mcp: [],
 	contextFiles: [],
 	systemFiles: [],
-	toolNames: [],
+	tools: [],
 	toolCount: 0,
+	extensions: [],
 	promptChars: 0,
 	promptSections: [],
 };
@@ -134,9 +187,43 @@ function saveState(state: PanelState): void {
 	}
 }
 
+function loadStats(): SkillStats {
+	try {
+		const raw = JSON.parse(readFileSync(STATS_FILE(), "utf8")) as Record<string, { calls?: unknown; saved?: unknown }>;
+		const out: SkillStats = {};
+		for (const [name, value] of Object.entries(raw)) {
+			const calls = typeof value?.calls === "number" && Number.isFinite(value.calls) ? value.calls : 0;
+			const saved = typeof value?.saved === "number" && Number.isFinite(value.saved) ? value.saved : 0;
+			out[name] = { calls, saved };
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+function saveStats(stats: SkillStats): void {
+	try {
+		writeFileSync(STATS_FILE(), `${JSON.stringify(stats, null, 2)}\n`);
+	} catch {
+		// 忽略
+	}
+}
+
 function humanSize(bytes: number): string {
 	if (bytes < 1024) return `${bytes}B`;
 	return `${(bytes / 1024).toFixed(1)}k`;
+}
+
+/** 粗略 token 估算：英文约 4 字符/token，CJK 更密，取 3.5 折中 */
+function estimateTokens(text: string | number): number {
+	const length = typeof text === "number" ? text : text.length;
+	return Math.max(1, Math.round(length / 3.5));
+}
+
+function humanTokens(tokens: number): string {
+	if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`;
+	return `${tokens}`;
 }
 
 function pathSize(path: string): FileEntry | undefined {
@@ -146,6 +233,16 @@ function pathSize(path: string): FileEntry | undefined {
 		return { path, size: st.size };
 	} catch {
 		return undefined;
+	}
+}
+
+function readdirSafe(dir: string): string[] {
+	try {
+		return readdirSync(dir, { withFileTypes: true })
+			.filter((entry) => entry.isFile())
+			.map((entry) => join(dir, entry.name));
+	} catch {
+		return [];
 	}
 }
 
@@ -161,6 +258,17 @@ function shortPath(path: string, cwd: string): string {
 	return path;
 }
 
+/** 用 realpath 做 key，避免大小写/符号链接造成同一个文件算两条 */
+function pathKey(path: string): string {
+	let key = path;
+	try {
+		key = realpathSync.native(path);
+	} catch {
+		// 保持原路径作 key
+	}
+	return process.platform === "win32" ? key.toLowerCase() : key;
+}
+
 function listContextFiles(cwd: string, dirs: string[], names: string[]): FileEntry[] {
 	const out: FileEntry[] = [];
 	// Windows/macOS 文件系统大小写不敏感，AGENTS.md 和 AGENTS.MD 会命中同一个文件
@@ -170,13 +278,7 @@ function listContextFiles(cwd: string, dirs: string[], names: string[]): FileEnt
 			const full = join(dir, name);
 			const entry = pathSize(full);
 			if (!entry) continue;
-			let key = full;
-			try {
-				key = realpathSync.native(full);
-			} catch {
-				// 保持原路径作 key
-			}
-			key = process.platform === "win32" ? key.toLowerCase() : key;
+			const key = pathKey(full);
 			if (seen.has(key)) continue;
 			seen.add(key);
 			out.push(entry);
@@ -205,7 +307,131 @@ function readMcpDeclarations(cwd: string): McpEntry[] {
 	return out;
 }
 
+/** settings.packages / settings.extensions 可能是字符串，也可能是 { source, extensions } 对象 */
+interface SettingsShape {
+	packages?: Array<string | { source?: string }>;
+	extensions?: string[];
+}
+
+/** 从 package.json 里读出 pi 包的扩展入口，拿不到就当普通目录处理 */
+function packageInfo(dir: string): { name?: string; extensions: string[] } {
+	try {
+		const raw = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {
+			name?: string;
+			pi?: { extensions?: string[] };
+		};
+		const list = Array.isArray(raw.pi?.extensions) ? raw.pi!.extensions!.map(String) : [];
+		return { name: raw.name, extensions: list.map((entry) => join(dir, entry)) };
+	} catch {
+		return { extensions: [] };
+	}
+}
+
+/**
+ * 枚举"当前正在加载的扩展"。
+ * 没有公开 API，只能按 pi 自己的加载顺序扫：
+ *   <agentDir>/extensions、<cwd>/.pi/extensions、settings.extensions、settings.packages、CLI -e。
+ */
+function discoverExtensions(pi: ExtensionAPI, cwd: string): ExtensionEntry[] {
+	const out: ExtensionEntry[] = [];
+	const seen = new Set<string>();
+
+	const add = (entry: ExtensionEntry) => {
+		const key = entry.path ? pathKey(entry.path) : `${entry.kind}:${entry.name}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		out.push(entry);
+	};
+
+	// 用户级 / 项目级目录里的单文件扩展
+	for (const file of readdirSafe(join(getAgentDir(), "extensions"))) {
+		if (!EXTENSION_FILE.test(file)) continue;
+		add({ name: basename(file).replace(EXTENSION_FILE, ""), kind: "user", path: file, files: [file] });
+	}
+	for (const file of readdirSafe(join(cwd, ".pi", "extensions"))) {
+		if (!EXTENSION_FILE.test(file)) continue;
+		add({ name: basename(file).replace(EXTENSION_FILE, ""), kind: "project", path: file, files: [file] });
+	}
+
+	let settings: SettingsShape = {};
+	try {
+		settings = pi.getSettings() as unknown as SettingsShape;
+	} catch {
+		// 忽略
+	}
+
+	// settings.extensions：直接列出的扩展文件
+	for (const entry of settings.extensions ?? []) {
+		const full = entry.startsWith("~") ? join(homedir(), entry.slice(1)) : entry;
+		if (!existsSync(full)) continue;
+		add({ name: basename(full).replace(EXTENSION_FILE, ""), kind: "user", path: full, files: [full] });
+	}
+
+	// settings.packages：pi 包，读它的 package.json 拿真实名字和入口
+	for (const entry of settings.packages ?? []) {
+		const source = typeof entry === "string" ? entry : entry?.source;
+		if (!source) continue;
+		const local = source.startsWith("file:") ? source.slice(5) : source;
+		const isDir = existsSync(local) && statSync(local).isDirectory();
+		if (!isDir) {
+			// npm / git 源：本地缓存路径拿不到，只显示来源
+			add({ name: source, kind: "package" });
+			continue;
+		}
+		const info = packageInfo(local);
+		const files = info.extensions.filter((file) => existsSync(file));
+		add({ name: info.name ?? basename(local), kind: "package", path: local, files });
+	}
+
+	// CLI -e / --extension
+	const argv = process.argv;
+	for (let index = 0; index < argv.length; index += 1) {
+		if (argv[index] !== "-e" && argv[index] !== "--extension") continue;
+		const value = argv[index + 1];
+		if (!value) continue;
+		add({ name: basename(value).replace(EXTENSION_FILE, ""), kind: "cli", path: value, files: [value] });
+	}
+
+	return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 // ---------------------------------------------------------------- 采集
+
+function collectSkills(
+	pi: ExtensionAPI,
+): SkillEntry[] {
+	try {
+		return pi
+			.getCommands()
+			.filter((command) => command.source === "skill")
+			.map((command) => {
+				const path = command.sourceInfo?.path;
+				const size = path ? (pathSize(path)?.size ?? 0) : 0;
+				return {
+					// 技能的 slash 命令名带 "skill:" 前缀，展示时去掉
+					name: command.name.replace(/^skill:/, ""),
+					description: command.description,
+					path,
+					size,
+					firstTokens: estimateTokens(size),
+				};
+			})
+			.sort((a, b) => a.name.localeCompare(b.name));
+	} catch {
+		return [];
+	}
+}
+
+function toolSource(tool: { name: string; sourceInfo?: { path?: string } }): string {
+	const path = tool.sourceInfo?.path ?? "";
+	if (path.startsWith("builtin:")) return "builtin";
+	if (tool.name.startsWith("mcp__")) {
+		const server = tool.name.split("__")[1];
+		return server ? `mcp:${server}` : "mcp";
+	}
+	if (path) return basename(path).replace(EXTENSION_FILE, "");
+	return "ext";
+}
 
 function collect(pi: ExtensionAPI, ctx: ExtensionContext, previous?: Snapshot): Snapshot {
 	const snap: Snapshot = {
@@ -217,22 +443,24 @@ function collect(pi: ExtensionAPI, ctx: ExtensionContext, previous?: Snapshot): 
 	try {
 		const commands = pi.getCommands();
 		snap.prompts = commands
-			.filter((c) => c.source === "prompt")
-			.map((c) => ({ name: c.name, description: c.description }))
-			.sort((a, b) => a.name.localeCompare(b.name));
-		// 技能的 slash 命令名带 "skill:" 前缀，展示时去掉
-		snap.skills = commands
-			.filter((c) => c.source === "skill")
-			.map((c) => ({ name: c.name.replace(/^skill:/, ""), description: c.description }))
+			.filter((command) => command.source === "prompt")
+			.map((command) => ({
+				name: command.name,
+				description: command.description,
+				path: command.sourceInfo?.path,
+			}))
 			.sort((a, b) => a.name.localeCompare(b.name));
 	} catch (error) {
 		snap.error = `commands: ${(error as Error).message}`;
 	}
+	snap.skills = collectSkills(pi);
 
 	// MCP：已连接（有 mcp__server__tool 工具）+ 已注册 + mcp.json 里声明的
 	const toolCounts = new Map<string, number>();
+	let allTools: ReturnType<ExtensionAPI["getAllTools"]> = [];
 	try {
-		for (const tool of pi.getAllTools()) {
+		allTools = pi.getAllTools();
+		for (const tool of allTools) {
 			if (!tool.name.startsWith("mcp__")) continue;
 			const server = tool.name.split("__")[1];
 			if (server) toolCounts.set(server, (toolCounts.get(server) ?? 0) + 1);
@@ -260,8 +488,18 @@ function collect(pi: ExtensionAPI, ctx: ExtensionContext, previous?: Snapshot): 
 	snap.mcp = [...mcp.values()].sort((a, b) => a.name.localeCompare(b.name));
 
 	try {
-		snap.toolNames = pi.getActiveTools();
-		snap.toolCount = snap.toolNames.length;
+		const active = new Set(pi.getActiveTools());
+		snap.tools = allTools
+			.filter((tool) => active.has(tool.name))
+			.map((tool) => ({ name: tool.name, source: toolSource(tool), description: tool.description }))
+			.sort((a, b) => a.name.localeCompare(b.name));
+		snap.toolCount = snap.tools.length;
+	} catch {
+		// 忽略
+	}
+
+	try {
+		snap.extensions = discoverExtensions(pi, ctx.cwd);
 	} catch {
 		// 忽略
 	}
@@ -285,6 +523,24 @@ function collect(pi: ExtensionAPI, ctx: ExtensionContext, previous?: Snapshot): 
 
 // ---------------------------------------------------------------- 渲染
 
+interface RenderItem {
+	label: string;
+	note?: string;
+	mark?: "ok" | "bad";
+	/** 进入详情（Enter）时展示的内容 */
+	detail: () => string[];
+}
+
+interface RenderSection {
+	title: string;
+	items: RenderItem[];
+}
+
+function paintWith(theme: Theme): (token: string, text: string) => string {
+	const fg = (theme as { fg?: (token: string, text: string) => string } | undefined)?.fg;
+	return (token, text) => (typeof fg === "function" ? fg.call(theme, token, text) : text);
+}
+
 function padTo(text: string, width: number): string {
 	const visible = visibleWidth(text);
 	if (visible === width) return text;
@@ -292,59 +548,34 @@ function padTo(text: string, width: number): string {
 	return text + " ".repeat(width - visible);
 }
 
-interface PanelItem {
-	label: string;
-	note?: string;
-	mark?: "ok" | "bad";
-}
-
-function renderSection(
+/**
+ * 一行 = 左对齐名称 + 右对齐说明。
+ * 说明放不下时先截说明（名称优先完整），只有名称本身就超宽才截名称。
+ */
+function alignRow(
 	theme: Theme,
-	title: string,
-	items: PanelItem[],
-	labelWidth: number,
-	width?: number,
-): string[] {
+	head: string,
+	note: string | undefined,
+	width: number,
+	active: boolean,
+): string {
 	const paint = paintWith(theme);
+	const inner = Math.max(8, width);
+	if (!note) return active ? paint("accent", head) : head;
 
-	const out = [paint("accent", `${title} ${paint("dim", `(${items.length})`)}`)];
-	if (items.length === 0) {
-		out.push(paint("dim", "  —"));
-		return out;
+	const available = inner - visibleWidth(head) - MIN_GAP;
+	if (available < MIN_NOTE_WIDTH) {
+		// 栏太窄：名称优先，说明直接不上屏
+		return active ? paint("accent", truncateToWidth(head, inner, "")) : truncateToWidth(head, inner, "");
 	}
-	for (const item of items) {
-		const mark = item.mark === "ok" ? `${paint("success", "✓")} ` : item.mark === "bad" ? `${paint("error", "✗")} ` : "";
-		const head = `  ${mark}${item.label}`;
-		if (!item.note) {
-			out.push(head);
-			continue;
-		}
-
-		const padding = Math.max(1, labelWidth - visibleWidth(head) + 2);
-		const line = `${head}${" ".repeat(padding)}${paint("dim", item.note)}`;
-		if (width === undefined || visibleWidth(line) <= width) {
-			out.push(line);
-			continue;
-		}
-
-		// 一行放不下：说明另起一行并折行，名字不被截掉
-		out.push(head);
-		const indent = "    ";
-		const available = Math.max(8, (width ?? 80) - visibleWidth(indent));
-		for (const piece of wrapTextWithAnsi(item.note, available)) {
-			out.push(paint("dim", indent + piece));
-		}
-	}
-	return out;
+	const shortNote = truncateToWidth(note, available, "…");
+	const gap = Math.max(MIN_GAP, inner - visibleWidth(head) - visibleWidth(shortNote));
+	const line = `${head}${" ".repeat(gap)}${paint(active ? "accent" : "dim", shortNote)}`;
+	return visibleWidth(line) > inner ? truncateToWidth(line, inner, "") : line;
 }
 
 // 面板顶部的 pi 标志：三行块字符画一个 π，右边跟名字与版本号
 const LOGO = ["██████", "▀█  █▀", " █  █"];
-
-function paintWith(theme: Theme): (token: string, text: string) => string {
-	const fg = (theme as { fg?: (token: string, text: string) => string } | undefined)?.fg;
-	return (token, text) => (typeof fg === "function" ? fg.call(theme, token, text) : text);
-}
 
 function renderHeader(theme: Theme, width?: number): string[] {
 	const paint = paintWith(theme);
@@ -363,86 +594,192 @@ function renderHeader(theme: Theme, width?: number): string[] {
 	});
 }
 
-function maxLabelWidth(groups: PanelItem[][]): number {
-	let max = 0;
-	for (const items of groups) for (const item of items) max = Math.max(max, visibleWidth(item.label) + 4);
-	return Math.min(24, max);
+interface NavState {
+	/** 面板是否接管键盘 */
+	active: boolean;
+	/** 当前选中项在扁平列表里的下标 */
+	cursor: number;
 }
 
-/**
- * 把快照换成面板行。每个资源类型一个分区，分区下逐条列出。
- * maxLines 为 undefined 时不截断；否则超出部分折叠成一行提示。
- */
 interface PanelOptions {
 	width?: number;
 	maxLines?: number;
+	nav?: NavState;
+}
+
+interface PanelModel {
+	lines: string[];
+	/** 扁平可选条目，顺序与渲染顺序一致 */
+	items: RenderItem[];
 }
 
 /**
- * 把快照换成面板行。每个资源类型一个分区，分区下逐条列出。
- * width：栏宽，用于决定“说明文字是同行还是换行”；maxLines：高度不够时折叠。
+ * 把快照换成面板行。所有分区共用「名称左 / 说明右」的列线。
  */
-function buildLines(theme: Theme, snap: Snapshot, cwd: string, options: PanelOptions = {}): string[] {
-	const { width, maxLines } = options;
+function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats, options: PanelOptions = {}): PanelModel {
+	const { maxLines, nav } = options;
+	const width = options.width ?? FALLBACK_WIDTH;
 	const paint = paintWith(theme);
 
-	const promptItems: PanelItem[] = snap.prompts.map((p) => ({
-		label: `/${p.name}`,
-		note: p.description,
+	const promptItems: RenderItem[] = snap.prompts.map((prompt) => ({
+		label: `/${prompt.name}`,
+		note: prompt.description,
+		detail: () => [
+			`提示词 /${prompt.name}`,
+			...(prompt.description ? [`说明    ${prompt.description}`] : []),
+			...(prompt.path ? [`文件    ${shortPath(prompt.path, cwd)}`, `完整路径 ${prompt.path}`] : []),
+			"",
+			"输入这个斜杠命令即可展开成一条 user 消息。",
+		],
 	}));
-	// 技能只列名字：description 往往很长，在窄栏里只会把面板拉高
-	const skillItems: PanelItem[] = snap.skills.map((s) => ({ label: s.name }));
-	const mcpItems: PanelItem[] = snap.mcp.map((m) => ({
-		label: m.name,
-		mark: m.connected ? "ok" : "bad",
-		note: `${m.tools} tools · ${m.transport}`,
+
+	// 技能：左边名字，右边调用次数；已被缓存过的技能用 ✓ 标出来
+	const skillItems: RenderItem[] = snap.skills.map((skill) => {
+		const stat = stats[skill.name];
+		const calls = stat?.calls ?? 0;
+		const saved = stat?.saved ?? 0;
+		return {
+			label: skill.name,
+			note: `${calls}×`,
+			mark: calls > 0 ? "ok" : undefined,
+			detail: () => [
+				`技能 ${skill.name}`,
+				...(skill.description ? [`说明    ${skill.description}`] : []),
+				...(skill.path ? [`文件    ${shortPath(skill.path, cwd)}`, `完整路径 ${skill.path}`] : []),
+				`体积    ${humanSize(skill.size)}（≈ ${humanTokens(skill.firstTokens)} tok）`,
+				"",
+				`调用次数 ${calls}`,
+				"token  首次注入后，同一会话内再次调用只发一条指针（≈30 tok）",
+				`已省    ${humanTokens(saved)} tok`,
+				"",
+				"缓存随会话压缩失效：压缩后下一次调用会重新注入完整指令。",
+			],
+		};
+	});
+
+	const mcpItems: RenderItem[] = snap.mcp.map((server) => ({
+		label: server.name,
+		mark: server.connected ? "ok" : "bad",
+		note: `${server.tools} tools · ${server.transport}`,
+		detail: () => [
+			`MCP ${server.name}`,
+			`状态    ${server.connected ? "已连接" : "未连接（没有注册出工具）"}`,
+			`传输    ${server.transport}`,
+			`工具    ${server.tools}`,
+			...(toolCountsFor(snap, server.name).length
+				? ["", "工具列表", ...toolCountsFor(snap, server.name).map((name) => `  ${name}`)]
+				: []),
+			"",
+			`配置    ${shortPath(join(getAgentDir(), "mcp.json"), cwd)} 或 .pi/mcp.json`,
+		],
 	}));
-	const contextItems: PanelItem[] = snap.contextFiles.map((f) => ({
-		label: shortPath(f.path, cwd),
-		note: humanSize(f.size),
+
+	const contextItems: RenderItem[] = snap.contextFiles.map((file) => ({
+		label: shortPath(file.path, cwd),
+		note: humanSize(file.size),
+		detail: () => [`上下文文件`, `路径    ${file.path}`, `大小    ${humanSize(file.size)}`, "", "内容会拼进系统提示词。"],
 	}));
-	const systemItems: PanelItem[] = snap.systemFiles.map((f) => ({
-		label: shortPath(f.path, cwd),
-		note: humanSize(f.size),
+
+	const systemItems: RenderItem[] = snap.systemFiles.map((file) => ({
+		label: shortPath(file.path, cwd),
+		note: humanSize(file.size),
+		detail: () => [`系统提示词文件`, `路径    ${file.path}`, `大小    ${humanSize(file.size)}`, "", "会作为系统提示词的前缀/追加段。"],
 	}));
 	if (snap.promptChars > 0) {
 		systemItems.push({
 			label: "prompt",
 			note: `${(snap.promptChars / 1000).toFixed(1)}k${snap.promptSections.length ? ` · ${snap.promptSections.length} 段` : ""}`,
+			detail: () => [
+				"当前系统提示词",
+				`字符    ${snap.promptChars}（≈ ${humanTokens(estimateTokens(snap.promptChars))} tok）`,
+				`段数    ${snap.promptSections.length}`,
+				...(snap.promptSections.length ? ["", "段落", ...snap.promptSections.map((heading) => `  ${heading}`)] : []),
+			],
 		});
 	}
-	const toolItems: PanelItem[] = snap.toolNames.map((name) => ({ label: name }));
 
-	const labelWidth = maxLabelWidth([promptItems, skillItems, mcpItems, contextItems, systemItems]);
-	const sections: string[][] = [
-		renderSection(theme, "提示词", promptItems, labelWidth, width),
-		renderSection(theme, "技能", skillItems, labelWidth, width),
-		renderSection(theme, "MCP", mcpItems, labelWidth, width),
-		renderSection(theme, "上下文", contextItems, labelWidth, width),
-		renderSection(theme, "系统", systemItems, labelWidth, width),
-		renderSection(theme, "工具", toolItems, labelWidth, width),
+	const toolItems: RenderItem[] = snap.tools.map((tool) => ({
+		label: tool.name,
+		note: tool.source,
+		detail: () => [
+			`工具 ${tool.name}`,
+			`来源    ${tool.source}`,
+			...(tool.description ? [`说明    ${tool.description}`] : []),
+			"",
+			"这是当前声明给模型的工具集合。",
+		],
+	}));
+
+	const extensionItems: RenderItem[] = snap.extensions.map((extension) => ({
+		label: extension.name,
+		note: extension.kind,
+		detail: () => [
+			`扩展 ${extension.name}`,
+			`来源    ${extension.kind}`,
+			...(extension.path ? [`路径    ${shortPath(extension.path, cwd)}`, `完整路径 ${extension.path}`] : []),
+			...(extension.files?.length
+				? ["", "入口文件", ...extension.files.map((file) => `  ${shortPath(file, cwd)}`)]
+				: []),
+			"",
+			"扩展在启动时加载，改动后需要 /reload。",
+		],
+	}));
+
+	const sections: RenderSection[] = [
+		{ title: "提示词", items: promptItems },
+		{ title: "技能", items: skillItems },
+		{ title: "MCP", items: mcpItems },
+		{ title: "上下文", items: contextItems },
+		{ title: "系统", items: systemItems },
+		{ title: "工具", items: toolItems },
+		{ title: "扩展", items: extensionItems },
 	];
 
-	const rows: string[] = [...renderHeader(theme, width), ""];
-	if (width !== undefined) rows.push(paint("dim", "─".repeat(Math.max(8, Math.min(width, 40)))));
-	rows.push("");
-	rows.push(paint("accent", "◆ 已加载资源"));
-	sections.forEach((section, index) => {
-		if (index > 0) rows.push("");
-		rows.push(...section);
-	});
-	if (snap.promptSections.length) {
-		rows.push("");
-		rows.push(paint("accent", "提示词结构"));
-		for (const heading of snap.promptSections) rows.push(paint("dim", `  ${heading}`));
-	}	if (snap.error) rows.push(paint("error", `! ${snap.error}`));
+	const items: RenderItem[] = sections.flatMap((section) => section.items);
+	const lines: string[] = [...renderHeader(theme, options.width), ""];
+	if (options.width !== undefined) lines.push(paint("dim", "─".repeat(Math.max(8, Math.min(width, 40)))));
+	lines.push("");
+	lines.push(paint("accent", "◆ 已加载资源"));
 
-	if (maxLines !== undefined && rows.length > maxLines) {
-		const kept = Math.max(1, maxLines - 1);
-		const hidden = rows.length - kept;
-		return [...rows.slice(0, kept), paint("dim", `… 还有 ${hidden} 行`)].slice(0, maxLines);
+	let index = 0;
+	sections.forEach((section, sectionIndex) => {
+		if (sectionIndex > 0) lines.push("");
+		lines.push(paint("accent", `${section.title} ${paint("dim", `(${section.items.length})`)}`));
+		if (section.items.length === 0) {
+			lines.push(paint("dim", "  —"));
+			return;
+		}
+		for (const item of section.items) {
+			const active = Boolean(nav?.active && nav.cursor === index);
+			const mark =
+				item.mark === "ok" ? `${paint("success", "✓")} ` : item.mark === "bad" ? `${paint("error", "✗")} ` : "";
+			const marker = active ? `${paint("accent", "▸")} ` : "  ";
+			const head = `${marker}${mark}${item.label}`;
+			lines.push(alignRow(theme, head, item.note, width, active));
+			index += 1;
+		}
+	});
+
+	if (snap.error) {
+		lines.push("");
+		lines.push(paint("error", `! ${snap.error}`));
 	}
-	return rows;
+
+	if (nav?.active) {
+		lines.push("");
+		lines.push(paint("accent", "↑↓ 选择 · ⏎ 详情 · esc 退出"));
+	}
+
+	if (maxLines !== undefined && lines.length > maxLines) {
+		const kept = Math.max(1, maxLines - 1);
+		return { lines: [...lines.slice(0, kept), paint("dim", `… 还有 ${lines.length - kept} 行`)], items };
+	}
+	return { lines, items };
+}
+
+/** 某个 MCP server 注册出来的工具名，用于详情页 */
+function toolCountsFor(snap: Snapshot, server: string): string[] {
+	return snap.tools.filter((tool) => tool.name.startsWith(`mcp__${server}__`)).map((tool) => tool.name);
 }
 
 class WidgetPanel implements Component {
@@ -553,6 +890,18 @@ export default function (pi: ExtensionAPI) {
 	let snap: Snapshot = { ...EMPTY };
 	let activeTui: TUI | undefined;
 	let sessionCwd = process.cwd();
+	let stats: SkillStats = loadStats();
+
+	// 键盘导航：面板被 ← 聚焦后接管上下箭头与回车
+	const nav: NavState = { active: false, cursor: 0 };
+	let navItems: RenderItem[] = [];
+	let navTui: TUI | undefined;
+	let detailOpen = false;
+
+	// 本会话已经完整注入过指令的技能（key = SKILL.md 的 realpath）
+	const delivered = new Set<string>();
+	// 记录"重复读 SKILL.md"的调用，result 阶段把它们换成指针，省 token
+	const repeatReads = new Map<string, SkillEntry>();
 
 	// 全屏模式（ViewportTUI）下我们把布局根换成 HStack：[全高左栏 | 原来的整个 UI]
 	let dockTui: TUI | undefined;
@@ -564,7 +913,35 @@ export default function (pi: ExtensionAPI) {
 		Math.max(MIN_WIDTH, Math.min(panelWidth, MAX_WIDTH, Math.round(cols * 0.4)));
 
 	const repaint = () => {
-		activeTui?.requestRender();
+		(activeTui ?? navTui)?.requestRender();
+	};
+
+	const buildModel = (theme: Theme, width: number | undefined, maxLines?: number): PanelModel => {
+		const model = buildPanel(theme, snap, sessionCwd, stats, { width, maxLines, nav });
+		navItems = model.items;
+		const count = model.items.length;
+		if (count === 0) nav.cursor = 0;
+		else nav.cursor = Math.min(nav.cursor, count - 1);
+		return model;
+	};
+
+	const findSkillByPath = (rawPath: string): SkillEntry | undefined => {
+		if (!rawPath) return undefined;
+		let key: string;
+		try {
+			key = pathKey(rawPath);
+		} catch {
+			return undefined;
+		}
+		return snap.skills.find((skill) => skill.path && pathKey(skill.path) === key);
+	};
+
+	const bumpSkill = (skill: SkillEntry, savedTokens: number): void => {
+		const stat = stats[skill.name] ?? { calls: 0, saved: 0 };
+		stat.calls += 1;
+		stat.saved += savedTokens;
+		stats[skill.name] = stat;
+		saveStats(stats);
 	};
 
 	const mountedRoot = (tui: TUI): Component | undefined => {
@@ -610,16 +987,16 @@ export default function (pi: ExtensionAPI) {
 		// pi 切过模式 / 重新挂载过，根又变回去了 → 重新包一层
 		dockOriginal = root;
 		const cols = tui.terminal?.cols ?? 120;
-		const panelWidth = dockPanelWidth(cols);
-		dockWidth = panelWidth;
-		const panel = new DockPanel(tui, () => ctx.ui.theme, (width, height) =>
-			buildLines(ctx.ui.theme, snap, sessionCwd, { width, maxLines: height }),
+		const width = dockPanelWidth(cols);
+		dockWidth = width;
+		const panel = new DockPanel(tui, () => ctx.ui.theme, (inner, height) =>
+			buildModel(ctx.ui.theme, inner, height).lines,
 		);
 		const wrapper = new HStack(
 			[
 				{
 					component: panel,
-					basis: panelWidth,
+					basis: width,
 					shrink: 1,
 					minSize: MIN_WIDTH,
 					maxSize: MAX_WIDTH,
@@ -637,20 +1014,20 @@ export default function (pi: ExtensionAPI) {
 
 	const installRail = (ctx: ExtensionContext): void => {
 		ctx.ui.setWidget(WIDGET_KEY, undefined);
-		ctx.ui.setEditorComponent(
-			(tui, theme, keybindings) => {
-				activeTui = tui;
-				// 注意：编辑器工厂拿到的是 EditorTheme（只有边框色），
-				// 要取带 fg/bg 的全局主题必须用 ctx.ui.theme
-				return new RailEditor(
-					tui,
-					theme,
-					keybindings,
-					(railWidth) => buildLines(ctx.ui.theme, snap, sessionCwd, { width: railWidth, maxLines: 20 }),
-					() => panelWidth,
-				);
-			},
-		);
+		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
+			activeTui = tui;
+			navTui = tui;
+			ensureInput(tui, ctx);
+			// 注意：编辑器工厂拿到的是 EditorTheme（只有边框色），
+			// 要取带 fg/bg 的全局主题必须用 ctx.ui.theme
+			return new RailEditor(
+				tui,
+				theme,
+				keybindings,
+				(railWidth) => buildModel(ctx.ui.theme, railWidth, 20).lines,
+				() => panelWidth,
+			);
+		});
 	};
 
 	const applyUi = (ctx: ExtensionContext): void => {
@@ -680,6 +1057,8 @@ export default function (pi: ExtensionAPI) {
 				WIDGET_KEY,
 				(tui) => {
 					activeTui = tui;
+					navTui = tui;
+					ensureInput(tui, ctx);
 					if (!installDock(tui, ctx)) {
 						// 非 fullscreen 模式没有布局根可换，降级成编辑器侧栏
 						queueMicrotask(() => {
@@ -703,7 +1082,9 @@ export default function (pi: ExtensionAPI) {
 				WIDGET_KEY,
 				(tui) => {
 					activeTui = tui;
-					return new WidgetPanel((width) => buildLines(ctx.ui.theme, snap, sessionCwd, { width, maxLines: 26 }));
+					navTui = tui;
+					ensureInput(tui, ctx);
+					return new WidgetPanel((width) => buildModel(ctx.ui.theme, width, 30).lines);
 				},
 				{ placement: "aboveEditor" },
 			);
@@ -735,6 +1116,165 @@ export default function (pi: ExtensionAPI) {
 		repaint();
 	};
 
+	// ------------------------------------------------------------ 键盘导航
+
+	const exitNav = (): void => {
+		if (!nav.active) return;
+		nav.active = false;
+		repaint();
+	};
+
+	const enterNav = (): void => {
+		if (mode === "off" || nav.active || navItems.length === 0) return;
+		nav.active = true;
+		repaint();
+	};
+
+	const moveCursor = (delta: number): void => {
+		const count = navItems.length;
+		if (count === 0) return;
+		nav.cursor = ((nav.cursor + delta) % count + count) % count;
+		repaint();
+	};
+
+	/** 当前聚焦组件是不是空编辑器（这时 ← 才有"去面板"的含义） */
+	const focusedEditorIsEmpty = (tui: TUI): boolean => {
+		try {
+			const focused = tui.getFocusedComponent?.() as { getText?: () => string } | null | undefined;
+			if (!focused || typeof focused.getText !== "function") return false;
+			return (focused.getText() ?? "").length === 0;
+		} catch {
+			return false;
+		}
+	};
+
+	const openDetail = async (ctx: ExtensionContext, item: RenderItem | undefined): Promise<void> => {
+		if (!item || ctx.mode !== "tui" || detailOpen) return;
+		detailOpen = true;
+		const lines = item.detail();
+		try {
+			await ctx.ui.custom<void>(
+				(tui, theme, keybindings, done) => {
+					let offset = 0;
+					// 浮层最高占 80% 行，去掉标题、两条分隔线、提示行，剩下的才是正文
+					const viewport = (): number =>
+						Math.max(4, Math.min(lines.length, Math.floor((tui.terminal?.rows ?? 24) * 0.8) - 6));
+					return {
+						render(width: number): string[] {
+							const paint = paintWith(theme);
+							const inner = Math.max(16, width - 4);
+							const body = lines.slice(offset, offset + viewport());
+							const out: string[] = [
+								paint("accent", truncateToWidth(`◆ ${item.label}`, inner, "…")),
+								paint("dim", "─".repeat(inner)),
+								...body.map((line) => truncateToWidth(line, inner, "…")),
+							];
+							const more = lines.length > offset + viewport();
+							const hint = more ? "↑↓ 滚动 · ⏎/esc 关闭（还有内容）" : "⏎/esc 关闭";
+							out.push(paint("dim", "─".repeat(inner)));
+							out.push(paint("dim", hint));
+							// 外框留左右各一列空白，避免贴死终端边缘
+							return out.map((line) => ` ${line}`);
+						},
+						handleInput(data: string): void {
+							if (matchesKey(data, "up") || data === "k") offset = Math.max(0, offset - 1);
+							else if (matchesKey(data, "down") || data === "j")
+								offset = Math.min(Math.max(0, lines.length - viewport()), offset + 1);
+							else if (matchesKey(data, "pageup")) offset = Math.max(0, offset - viewport());
+							else if (matchesKey(data, "pagedown"))
+								offset = Math.min(Math.max(0, lines.length - viewport()), offset + viewport());
+							else if (
+								matchesKey(data, "enter") ||
+								matchesKey(data, "escape") ||
+								data === "q"
+							) {
+								done();
+								return;
+							} else {
+								return;
+							}
+							tui.requestRender();
+						},
+						invalidate(): void {},
+					};
+				},
+				{
+					overlay: true,
+					overlayOptions: {
+						anchor: "center",
+						width: "72%",
+						minWidth: 40,
+						maxHeight: "80%",
+						margin: 2,
+					},
+				},
+			);
+		} catch (error) {
+			ctx.ui.notify(`面板详情打不开：${(error as Error).message}`, "error");
+		} finally {
+			detailOpen = false;
+			repaint();
+		}
+	};
+
+	/**
+	 * 全局输入监听：比焦点组件先拿到按键。
+	 * 面板聚焦时接管 ↑↓ / Enter / Esc；否则在空编辑器上按 ← 进入面板。
+	 */
+	const onTerminalInput = (ctx: ExtensionContext, tui: TUI) => {
+		return (data: string): { consume?: boolean } | undefined => {
+			try {
+				if (mode === "off" || detailOpen) return undefined;
+				navTui = tui;
+
+				if (nav.active) {
+					if (matchesKey(data, "up") || data === "k") {
+						moveCursor(-1);
+						return { consume: true };
+					}
+					if (matchesKey(data, "down") || data === "j") {
+						moveCursor(1);
+						return { consume: true };
+					}
+					if (matchesKey(data, "enter")) {
+						void openDetail(ctx, navItems[nav.cursor]);
+						return { consume: true };
+					}
+					if (matchesKey(data, "escape") || matchesKey(data, "right") || matchesKey(data, "left")) {
+						exitNav();
+						return { consume: true };
+					}
+					// 其他键：让出焦点，正常输入，别把用户的话吞掉
+					exitNav();
+					return undefined;
+				}
+
+				// 光标在空输入框时按 ← 才切走，否则 ← 就是移动光标
+				if (matchesKey(data, "left") && focusedEditorIsEmpty(tui)) {
+					if (navItems.length > 0) {
+						enterNav();
+						return { consume: true };
+					}
+				}
+			} catch {
+				// 输入监听里绝不能抛
+			}
+			return undefined;
+		};
+	};
+
+	let unsubscribeInput: (() => void) | undefined;
+
+	/** TUI 工厂第一次拿到实例时注册全局输入监听（只注册一次） */
+	const ensureInput = (tui: TUI, ctx: ExtensionContext): void => {
+		if (unsubscribeInput || ctx.mode !== "tui") return;
+		try {
+			unsubscribeInput = ctx.ui.onTerminalInput(onTerminalInput(ctx, tui));
+		} catch {
+			// 注册不上就只损失键盘导航，面板本身照旧
+		}
+	};
+
 	// 所有事件处理器都包一层：面板挂掉不能影响 pi 本身
 	const safe = (name: string, handler: (ctx: ExtensionContext) => void) => (event: unknown, ctx: ExtensionContext) => {
 		try {
@@ -752,6 +1292,11 @@ export default function (pi: ExtensionAPI) {
 			state = loadState();
 			mode = state.mode;
 			panelWidth = state.width;
+			stats = loadStats();
+			delivered.clear();
+			repeatReads.clear();
+			nav.active = false;
+			nav.cursor = 0;
 			refresh(ctx, true);
 		}),
 	);
@@ -770,13 +1315,111 @@ export default function (pi: ExtensionAPI) {
 		}),
 	);
 
-	// 每轮结束顺手重扫：别人中途装了技能/MCP 也能看到
+	// 每轮结束顺手重扫：别人中途装了技能/MCP/扩展也能看到
 	pi.on(
 		"agent_settled",
 		safe("agent_settled", (ctx) => {
 			if (ctx.mode === "tui") refresh(ctx);
 		}),
 	);
+
+	// ------------------------------------------------------------ 技能缓存
+
+	/**
+	 * build 用 token，用的时候不用 token：
+	 * 第一次 /skill:name 正常展开完整指令；之后只发一条指针，省掉重复注入。
+	 */
+	pi.on("input", (event) => {
+		try {
+			const text = (event.text ?? "").trim();
+			const match = /^\/skill:([a-z0-9][a-z0-9._-]*)(?:\s+([\s\S]*))?$/i.exec(text);
+			if (!match) return undefined;
+			const name = match[1] ?? "";
+			const args = (match[2] ?? "").trim();
+			const skill = snap.skills.find((entry) => entry.name === name);
+			if (!skill) return undefined;
+			const key = skill.path ? pathKey(skill.path) : `name:${name}`;
+
+			if (!delivered.has(key)) {
+				// 首次：放行，让 pi 正常把完整指令注入上下文
+				delivered.add(key);
+				bumpSkill(skill, 0);
+				return undefined;
+			}
+
+			// 再次调用：只发指针，不重复塞全文
+			delivered.add(key);
+			bumpSkill(skill, skill.firstTokens);
+			const where = skill.path ? shortPath(skill.path, sessionCwd) : name;
+			const pointer = [
+				`[skill:${name}] 已在本次会话完整加载（${where}），为省 token 不再重复注入。`,
+				"按上文已加载的指令继续执行。",
+				args ? `本次请求：${args}` : "",
+				"若上文已被压缩或你确实需要原文，read 该文件后再继续。",
+			]
+				.filter(Boolean)
+				.join(" ");
+			repaint();
+			return { action: "transform", text: pointer };
+		} catch {
+			return undefined;
+		}
+	});
+
+	// 模型自己 read SKILL.md 也算一次技能调用
+	pi.on("tool_call", (event) => {
+		try {
+			if (event.toolName !== "read") return undefined;
+			const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown } | undefined;
+			const rawPath = typeof input?.path === "string" ? input.path : "";
+			const skill = findSkillByPath(rawPath);
+			if (!skill) return undefined;
+			const key = skill.path ? pathKey(skill.path) : `name:${skill.name}`;
+			// 带 offset/limit 的局部重读不参与缓存：那是用户在点名看原文
+			const explicitSlice = input?.offset !== undefined || input?.limit !== undefined;
+
+			if (!delivered.has(key)) {
+				delivered.add(key);
+				bumpSkill(skill, 0);
+				repaint();
+				return undefined;
+			}
+			bumpSkill(skill, explicitSlice ? 0 : skill.firstTokens);
+			if (!explicitSlice) repeatReads.set(event.toolCallId, skill);
+			repaint();
+			return undefined;
+		} catch {
+			return undefined;
+		}
+	});
+
+	// 重复 read 换成指针：内容还在上文，没必要再花一次 token
+	pi.on("tool_result", (event) => {
+		try {
+			if (event.toolName !== "read") return undefined;
+			const skill = repeatReads.get(event.toolCallId);
+			if (!skill) return undefined;
+			repeatReads.delete(event.toolCallId);
+			const where = skill.path ? shortPath(skill.path, sessionCwd) : skill.name;
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: `[缓存] ${where} 已在本次会话读过，内容仍在上下文里，不再重复返回以节省 token。需要原文时用 offset/limit 精确重读。`,
+					},
+				],
+			};
+		} catch {
+			return undefined;
+		}
+	});
+
+	// 压缩之后上文的技能全文可能已经被裁掉 → 缓存失效，下次重新注入
+	pi.on("session_compact", async () => {
+		delivered.clear();
+		repeatReads.clear();
+		repaint();
+	});
 
 	pi.on("before_agent_start", async (event, _ctx) => {
 		try {
@@ -786,7 +1429,7 @@ export default function (pi: ExtensionAPI) {
 				.split("\n")
 				.map((line) => /^#{1,2} (.+?)\s*$/.exec(line)?.[1])
 				.filter((heading): heading is string => Boolean(heading))
-				.slice(0, 6);
+				.slice(0, 8);
 			snap = { ...snap, promptChars: prompt.length, promptSections: sections };
 			repaint();
 		} catch {
@@ -795,22 +1438,38 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		unsubscribeInput?.();
+		unsubscribeInput = undefined;
 		removeDock();
 		activeTui = undefined;
+		navTui = undefined;
+		nav.active = false;
 	});
 
 	pi.registerCommand("panel", {
-		description: "资源面板：/panel [dock|rail|widget|off|refresh|width N]",
+		description: "资源面板：/panel [dock|rail|widget|off|refresh|width N|reset]",
 		handler: async (args, ctx) => {
 			const want = (args ?? "").trim().toLowerCase();
 
 			if (!want) {
-				ctx.ui.notify(`resources-panel: ${mode} · 栏宽 ${panelWidth} 列`, "info");
+				ctx.ui.notify(
+					`resources-panel: ${mode} · 栏宽 ${panelWidth} 列 · ${snap.extensions.length} 个扩展 · ${snap.skills.length} 个技能`,
+					"info",
+				);
 				return;
 			}
 			if (want === "refresh") {
 				refresh(ctx);
 				ctx.ui.notify("resources-panel refreshed", "info");
+				return;
+			}
+			if (want === "reset") {
+				stats = {};
+				saveStats(stats);
+				delivered.clear();
+				repeatReads.clear();
+				repaint();
+				ctx.ui.notify("技能统计与缓存已清空", "info");
 				return;
 			}
 			// /panel width [N]：不带数字只报当前值，带数字就改栏宽并立即重装
@@ -835,12 +1494,13 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (want !== "dock" && want !== "rail" && want !== "widget" && want !== "off") {
-				ctx.ui.notify("用法：/panel dock | rail | widget | off | refresh | width N", "error");
+				ctx.ui.notify("用法：/panel dock | rail | widget | off | refresh | width N | reset", "error");
 				return;
 			}
 			mode = want;
 			state = { mode, width: panelWidth };
 			saveState(state);
+			if (mode === "off") nav.active = false;
 			refresh(ctx, true);
 			ctx.ui.notify(`resources-panel: ${mode}`, "info");
 		},

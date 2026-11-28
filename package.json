@@ -1,15 +1,26 @@
 {
   "name": "pi-resources-panel",
-  "version": "0.1.0",
-  "description": "Resident panel that shows the resources loaded in the current Pi session (prompts, skills, MCP servers, context files, system prompts, tools).",
-  "keywords": ["pi-package", "pi-extension", "panel", "tui"],
+  "version": "0.2.0",
+  "description": "Resident panel that shows the resources loaded in the current Pi session (prompts, skills with call counts and token caching, MCP servers, context files, system prompts, tools, extensions).",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "panel",
+    "tui"
+  ],
   "license": "MIT",
   "pi": {
-    "extensions": ["./extensions/resources-panel.ts"]
+    "extensions": [
+      "./extensions/resources-panel.ts"
+    ]
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
   },
-  "files": ["extensions", "README.md", "CHANGELOG.md"]
+  "files": [
+    "extensions",
+    "README.md",
+    "CHANGELOG.md"
+  ]
 }
