@@ -5,7 +5,7 @@
  *   Context   AGENTS.md·CLAUDE.md（含祖先目录），带大小
  *   Skills    左：技能名  右：调用次数（见下方「技能缓存」）
  *   MCP       docs ✓ 3 tools · stdio / jira ✗ 0 tools · http
- *   Tools     当前激活的工具名，右侧标注来源（builtin / extension / mcp）
+ *   Tools     当前激活的工具名，右侧标注来源（core / extension / mcp）
  *   Extensions 当前加载的 extension（user / project / package / cli）
  *
  * 所有分区都是「左对齐名称 + 右对齐说明」的同一套列线，说明不再落到下一行。
@@ -422,7 +422,8 @@ function collectSkills(
 
 function toolSource(tool: { name: string; sourceInfo?: { path?: string } }): string {
 	const path = tool.sourceInfo?.path ?? "";
-	if (path.startsWith("builtin:")) return "builtin";
+	// pi 内核自带的工具（sourceInfo.path = "builtin:<name>"），面板上显示为 core
+	if (path.startsWith("builtin:")) return "core";
 	if (tool.name.startsWith("mcp__")) {
 		const server = tool.name.split("__")[1];
 		return server ? `mcp:${server}` : "mcp";

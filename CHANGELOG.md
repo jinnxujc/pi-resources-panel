@@ -19,6 +19,7 @@
   连同对应的采集代码与提示词体积统计；
 - 分区名改为英文：`Context` / `Skills` / `MCP` / `Tools` / `Extensions`，并把 `Context` 提到最上面。
 - 扩展分区不再在右侧标 `user` / `package` 这类来源标签，详情里只看入口文件与路径。
+- 工具来源标签 `builtin` 改为 `core`（pi 内核自带的 read/bash/edit/write/grep/ls 等）。
 
 ## [0.2.0]
 
