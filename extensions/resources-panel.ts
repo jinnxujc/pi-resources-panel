@@ -666,10 +666,8 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 
 	const extensionItems: RenderItem[] = snap.extensions.map((extension) => ({
 		label: extension.name,
-		note: extension.kind,
-		corner: () => extension.kind,
+		// 列表里不标 user / package：来源类型只在详情里出现
 		detail: () => [
-			`来源    ${extension.kind}`,
 			...(extension.path ? [`路径    ${shortPath(extension.path, cwd)}`, `完整路径 ${extension.path}`] : []),
 			...(extension.files?.length
 				? ["", "入口文件", ...extension.files.map((file) => `  ${shortPath(file, cwd)}`)]

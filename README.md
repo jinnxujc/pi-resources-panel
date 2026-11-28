@@ -7,7 +7,7 @@ Context     AGENTS.md / CLAUDE.md（含祖先目录，带大小）
 Skills      左：技能名      右：调用次数（0× / 3×）
 MCP         docs ✓ 3 tools · stdio / jira ✗ 0 tools · http
 Tools       当前激活的工具名，右侧标注来源（builtin / extension / mcp:xxx）
-Extensions  当前加载的 extension：user / project / package / cli
+Extensions  当前加载的 extension（详情里看入口文件路径）
 ```
 
 所有分区都是同一套列线：**名称左对齐，说明右对齐**，说明不会再折到下一行。
@@ -22,7 +22,7 @@ Extensions  当前加载的 extension：user / project / package / cli
 | Skills | `pi.getCommands()` 里 `source: "skill"` 的命令：`<agentDir>/skills/<name>/SKILL.md`、`.pi/skills/…`、包/设置里的 skills |
 | MCP | `pi.getAllTools()` 里的 `mcp__<server>__*`（判断连通与工具数）+ `pi.getMcpServers()` + `<agentDir>/mcp.json` / `.pi/mcp.json` 的声明 |
 | Tools | `pi.getActiveTools()` ∩ `pi.getAllTools()`，来源按 `sourceInfo` 标成 builtin / extension / mcp |
-| Extensions | 扫 `<agentDir>/extensions`、`.pi/extensions`、`settings.extensions`、`settings.packages`、CLI `-e` |
+| Extensions | 扫 `<agentDir>/extensions`、`.pi/extensions`、`settings.extensions`、`settings.packages`、CLI `-e`（列表不再标 user / package，详情里看路径） |
 
 所以默认配置下没建 `mcp.json`、`AGENTS.md` 时，MCP / Context 就是空的：分区头仍显示
 `MCP (0)` 这样的事实，但不额外占行、也不写路径（默认 32 列栏宽会把路径截成半截）。
