@@ -3,25 +3,55 @@
 常驻面板，实时展示当前 Pi 会话「已加载」的资源。
 
 ```
-提示词  /review、/commit …
-技能    左：技能名      右：调用次数（0× / 3×）
-MCP     docs ✓ 3 tools · stdio / jira ✗ 0 tools · http
-上下文  AGENTS.md / CLAUDE.md（含祖先目录，带大小）
-系统    SYSTEM.md / APPEND_SYSTEM.md，并显示提示词总字符数与段数
-工具    当前激活的工具名，右侧标注来源（builtin / extension / mcp:xxx）
-扩展    当前加载的 extension：user / project / package / cli
+Context     AGENTS.md / CLAUDE.md（含祖先目录，带大小）
+Skills      左：技能名      右：调用次数（0× / 3×）
+MCP         docs ✓ 3 tools · stdio / jira ✗ 0 tools · http
+Tools       当前激活的工具名，右侧标注来源（builtin / extension / mcp:xxx）
+Extensions  当前加载的 extension：user / project / package / cli
 ```
 
 所有分区都是同一套列线：**名称左对齐，说明右对齐**，说明不会再折到下一行。
+
+## 每个分区取什么
+
+面板只列「当前会话真的加载了的东西」，不是把磁盘上所有同名文件都算进去：
+
+| 分区 | 数据来源 |
+| --- | --- |
+| Context | `<agentDir>`、cwd 及**所有祖先目录**、`<cwd>/.pi` 下的 `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` |
+| Skills | `pi.getCommands()` 里 `source: "skill"` 的命令：`<agentDir>/skills/<name>/SKILL.md`、`.pi/skills/…`、包/设置里的 skills |
+| MCP | `pi.getAllTools()` 里的 `mcp__<server>__*`（判断连通与工具数）+ `pi.getMcpServers()` + `<agentDir>/mcp.json` / `.pi/mcp.json` 的声明 |
+| Tools | `pi.getActiveTools()` ∩ `pi.getAllTools()`，来源按 `sourceInfo` 标成 builtin / extension / mcp |
+| Extensions | 扫 `<agentDir>/extensions`、`.pi/extensions`、`settings.extensions`、`settings.packages`、CLI `-e` |
+
+所以默认配置下没建 `mcp.json`、`AGENTS.md` 时，MCP / Context 就是空的：分区头仍显示
+`MCP (0)` 这样的事实，但不额外占行、也不写路径（默认 32 列栏宽会把路径截成半截）。
+要知道该往哪放文件，执行 `/panel`，它会把空分区和对应路径一并列出来：
+
+```
+resources-panel: dock · 栏宽 32 列 · 1 个扩展 · 3 个技能
+空分区：MCP（放 ~/.pi/agent/mcp.json） · Context（放 ~/.pi/agent/AGENTS.md）
+```
+
+prompt 模板（`/review` 这类）和 `SYSTEM.md` / `APPEND_SYSTEM.md` 不再列——前者用 `/` 补全就能看到，
+后者是极少数会话才用的覆盖项，为它常驻一个空分区不值得。
 
 ## 键盘
 
 | 操作 | 效果 |
 | --- | --- |
-| 输入框为空时按 `←` | 焦点切到面板 |
-| `↑` `↓`（或 `k` `j`） | 在面板里移动 |
+| 输入框为空时按一下 `←` | 焦点切到面板，选中项停在第一个（只是选中，不打开详情） |
+| `↑` `↓`（或 `k` `j`） | 在面板里移动选中项 |
+| `←` | 停留在面板：按住或连按都不会跳出 |
 | `⏎` | 打开详情浮层（路径、大小、工具列表、token 账本……） |
 | `esc` / `→` | 回到输入框 |
+
+选中项超出可视高度时面板会跟着滚动，选中项始终留在屏幕内。
+
+`⏎` 打开的详情是一张直角边框的卡片：内部有自己的底色，不会和下面的对话/面板黑底混在一起。
+边框用与正文相同的文字颜色（跟随终端主题的前景色），标题行左边是名称，
+右上角是角标（技能显示调用次数、文件显示大小、工具显示来源……）；
+技能详情把文件/体积列在前面，**说明折行后放在最后**。`↑↓` 滚动，`⏎` / `esc` 关闭。
 
 面板接管键盘时，其他按键会直接把焦点让回输入框，不会吞掉你正在打的内容。
 

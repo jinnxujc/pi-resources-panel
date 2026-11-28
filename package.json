@@ -1,6 +1,6 @@
 {
   "name": "pi-resources-panel",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Resident panel that shows the resources loaded in the current Pi session (prompts, skills with call counts and token caching, MCP servers, context files, system prompts, tools, extensions).",
   "keywords": [
     "pi-package",

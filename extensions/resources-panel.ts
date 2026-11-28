@@ -1,14 +1,12 @@
 /**
  * resources-panel — 常驻展示当前会话「已加载」的资源
  *
- * 面板顶部是 pi 的 logo 与版本号，下面按分区列资源：
- *   提示词  /review、/commit …（带 description）
- *   技能    左：技能名  右：调用次数（见下方「技能缓存」）
- *   MCP     docs ✓ 3 tools · stdio / jira ✗ 0 tools · http
- *   上下文   AGENTS.md·CLAUDE.md（含祖先目录），带大小
- *   系统     SYSTEM.md / APPEND_SYSTEM.md，带大小；另显提示词总字符数与段数
- *   工具    当前激活的工具名，右侧标注来源（builtin / extension / mcp）
- *   扩展    当前加载的 extension（user / project / package / cli）
+ * 面板顶部是 pi 的 logo 与版本号，下面按分区列资源（分区名统一英文）：
+ *   Context   AGENTS.md·CLAUDE.md（含祖先目录），带大小
+ *   Skills    左：技能名  右：调用次数（见下方「技能缓存」）
+ *   MCP       docs ✓ 3 tools · stdio / jira ✗ 0 tools · http
+ *   Tools     当前激活的工具名，右侧标注来源（builtin / extension / mcp）
+ *   Extensions 当前加载的 extension（user / project / package / cli）
  *
  * 所有分区都是「左对齐名称 + 右对齐说明」的同一套列线，说明不再落到下一行。
  *
@@ -17,7 +15,7 @@
  *   同一会话内再次调用只注入一行指针（约三十 token），不再重复塞 SKILL.md；
  *   会话被压缩（compaction）后缓存失效，下一次调用重新注入。
  *
- * 键盘：编辑器为空时按 ← 进入面板 → ↑↓ 移动 → Enter 看详情 → Esc/→ 回编辑器。
+ * 键盘：编辑器为空时按一下 ← 就停在面板上（选中第一项）→ ↑↓ 选 → Enter 看详情 → Esc/→ 回编辑器。
  *
  * 命令：
  *   /panel              查看当前模式
@@ -55,7 +53,16 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { HStack } from "@earendil-works/pi-tui";
 import type { Component, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+
+/**
+ * 支持 kitty 协议的终端会把「松开按键」也当成一个事件送进来（形如 \x1b[1;1:3D），
+ * 而 matchesKey 只看序列形状、不区分按下/松开。
+ * 导航必须只认按下，否则按一次 ← 会被「按下进入 + 松开退出」抵消掉，
+ * 表现就是必须一直按住 ← 面板才停住。
+ * 这里自己认 kitty 的事件类型（:1 按下 / :2 重复 / :3 松开），不依赖宿主版本。
+ */
+const isReleaseEvent = (data: string): boolean => /:\d*3(?:u|~|[A-Z])/.test(data);
 
 type Mode = "dock" | "rail" | "widget" | "off";
 
@@ -79,7 +86,6 @@ function clampWidth(width: number): number {
 }
 
 const CONTEXT_NAMES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
-const SYSTEM_NAMES = ["SYSTEM.md", "APPEND_SYSTEM.md"];
 const EXTENSION_FILE = /\.(ts|tsx|js|mjs|cjs)$/i;
 
 interface NamedEntry {
@@ -131,30 +137,22 @@ interface SkillStat {
 type SkillStats = Record<string, SkillStat>;
 
 interface Snapshot {
-	prompts: NamedEntry[];
 	skills: SkillEntry[];
 	mcp: McpEntry[];
 	contextFiles: FileEntry[];
-	systemFiles: FileEntry[];
 	tools: ToolEntry[];
 	toolCount: number;
 	extensions: ExtensionEntry[];
-	promptChars: number;
-	promptSections: string[];
 	error?: string;
 }
 
 const EMPTY: Snapshot = {
-	prompts: [],
 	skills: [],
 	mcp: [],
 	contextFiles: [],
-	systemFiles: [],
 	tools: [],
 	toolCount: 0,
 	extensions: [],
-	promptChars: 0,
-	promptSections: [],
 };
 
 // ---------------------------------------------------------------- 工具函数
@@ -433,26 +431,10 @@ function toolSource(tool: { name: string; sourceInfo?: { path?: string } }): str
 	return "ext";
 }
 
-function collect(pi: ExtensionAPI, ctx: ExtensionContext, previous?: Snapshot): Snapshot {
+function collect(pi: ExtensionAPI, ctx: ExtensionContext): Snapshot {
 	const snap: Snapshot = {
 		...EMPTY,
-		promptChars: previous?.promptChars ?? 0,
-		promptSections: previous?.promptSections ?? [],
 	};
-
-	try {
-		const commands = pi.getCommands();
-		snap.prompts = commands
-			.filter((command) => command.source === "prompt")
-			.map((command) => ({
-				name: command.name,
-				description: command.description,
-				path: command.sourceInfo?.path,
-			}))
-			.sort((a, b) => a.name.localeCompare(b.name));
-	} catch (error) {
-		snap.error = `commands: ${(error as Error).message}`;
-	}
 	snap.skills = collectSkills(pi);
 
 	// MCP：已连接（有 mcp__server__tool 工具）+ 已注册 + mcp.json 里声明的
@@ -516,7 +498,6 @@ function collect(pi: ExtensionAPI, ctx: ExtensionContext, previous?: Snapshot): 
 	dirs.push(join(ctx.cwd, ".pi"));
 
 	snap.contextFiles = listContextFiles(ctx.cwd, dirs, CONTEXT_NAMES);
-	snap.systemFiles = listContextFiles(ctx.cwd, dirs, SYSTEM_NAMES);
 
 	return snap;
 }
@@ -527,8 +508,10 @@ interface RenderItem {
 	label: string;
 	note?: string;
 	mark?: "ok" | "bad";
-	/** 进入详情（Enter）时展示的内容 */
-	detail: () => string[];
+	/** 详情浮层右上角的角标（默认不显示） */
+	corner?: () => string | undefined;
+	/** 进入详情（Enter）时展示的内容；width 是浮层内部可用宽度，用来折行 */
+	detail: (width?: number) => string[];
 }
 
 interface RenderSection {
@@ -621,39 +604,27 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 	const width = options.width ?? FALLBACK_WIDTH;
 	const paint = paintWith(theme);
 
-	const promptItems: RenderItem[] = snap.prompts.map((prompt) => ({
-		label: `/${prompt.name}`,
-		note: prompt.description,
-		detail: () => [
-			`提示词 /${prompt.name}`,
-			...(prompt.description ? [`说明    ${prompt.description}`] : []),
-			...(prompt.path ? [`文件    ${shortPath(prompt.path, cwd)}`, `完整路径 ${prompt.path}`] : []),
-			"",
-			"输入这个斜杠命令即可展开成一条 user 消息。",
-		],
-	}));
-
 	// 技能：左边名字，右边调用次数；已被缓存过的技能用 ✓ 标出来
 	const skillItems: RenderItem[] = snap.skills.map((skill) => {
 		const stat = stats[skill.name];
 		const calls = stat?.calls ?? 0;
-		const saved = stat?.saved ?? 0;
 		return {
 			label: skill.name,
 			note: `${calls}×`,
 			mark: calls > 0 ? "ok" : undefined,
-			detail: () => [
-				`技能 ${skill.name}`,
-				...(skill.description ? [`说明    ${skill.description}`] : []),
-				...(skill.path ? [`文件    ${shortPath(skill.path, cwd)}`, `完整路径 ${skill.path}`] : []),
-				`体积    ${humanSize(skill.size)}（≈ ${humanTokens(skill.firstTokens)} tok）`,
-				"",
-				`调用次数 ${calls}`,
-				"token  首次注入后，同一会话内再次调用只发一条指针（≈30 tok）",
-				`已省    ${humanTokens(saved)} tok`,
-				"",
-				"缓存随会话压缩失效：压缩后下一次调用会重新注入完整指令。",
-			],
+			// 角落只放一句话：调用次数
+			corner: () => `${calls} 次调用`,
+			detail: (width) => {
+				// 说明是这张卡最重要的信息，折成多行放在最后
+				const textWidth = Math.max(20, (width ?? 60) - 2);
+				return [
+					...(skill.path ? [`文件    ${shortPath(skill.path, cwd)}`, `完整路径 ${skill.path}`] : []),
+					`体积    ${humanSize(skill.size)}（≈ ${humanTokens(skill.firstTokens)} tok）`,
+					...(skill.description
+						? ["", "说明", ...wrapTextWithAnsi(skill.description, textWidth).map((part) => `  ${part}`)]
+						: []),
+				];
+			},
 		};
 	});
 
@@ -661,8 +632,8 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 		label: server.name,
 		mark: server.connected ? "ok" : "bad",
 		note: `${server.tools} tools · ${server.transport}`,
+		corner: () => `${server.tools} tools`,
 		detail: () => [
-			`MCP ${server.name}`,
 			`状态    ${server.connected ? "已连接" : "未连接（没有注册出工具）"}`,
 			`传输    ${server.transport}`,
 			`工具    ${server.tools}`,
@@ -677,32 +648,15 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 	const contextItems: RenderItem[] = snap.contextFiles.map((file) => ({
 		label: shortPath(file.path, cwd),
 		note: humanSize(file.size),
-		detail: () => [`上下文文件`, `路径    ${file.path}`, `大小    ${humanSize(file.size)}`, "", "内容会拼进系统提示词。"],
+		corner: () => humanSize(file.size),
+		detail: () => [`路径    ${file.path}`, `大小    ${humanSize(file.size)}`, "", "内容会拼进系统提示词。"],
 	}));
-
-	const systemItems: RenderItem[] = snap.systemFiles.map((file) => ({
-		label: shortPath(file.path, cwd),
-		note: humanSize(file.size),
-		detail: () => [`系统提示词文件`, `路径    ${file.path}`, `大小    ${humanSize(file.size)}`, "", "会作为系统提示词的前缀/追加段。"],
-	}));
-	if (snap.promptChars > 0) {
-		systemItems.push({
-			label: "prompt",
-			note: `${(snap.promptChars / 1000).toFixed(1)}k${snap.promptSections.length ? ` · ${snap.promptSections.length} 段` : ""}`,
-			detail: () => [
-				"当前系统提示词",
-				`字符    ${snap.promptChars}（≈ ${humanTokens(estimateTokens(snap.promptChars))} tok）`,
-				`段数    ${snap.promptSections.length}`,
-				...(snap.promptSections.length ? ["", "段落", ...snap.promptSections.map((heading) => `  ${heading}`)] : []),
-			],
-		});
-	}
 
 	const toolItems: RenderItem[] = snap.tools.map((tool) => ({
 		label: tool.name,
 		note: tool.source,
+		corner: () => tool.source,
 		detail: () => [
-			`工具 ${tool.name}`,
 			`来源    ${tool.source}`,
 			...(tool.description ? [`说明    ${tool.description}`] : []),
 			"",
@@ -713,8 +667,8 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 	const extensionItems: RenderItem[] = snap.extensions.map((extension) => ({
 		label: extension.name,
 		note: extension.kind,
+		corner: () => extension.kind,
 		detail: () => [
-			`扩展 ${extension.name}`,
 			`来源    ${extension.kind}`,
 			...(extension.path ? [`路径    ${shortPath(extension.path, cwd)}`, `完整路径 ${extension.path}`] : []),
 			...(extension.files?.length
@@ -725,31 +679,33 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 		],
 	}));
 
+	// 上下文放最上面：它是每个会话最可能有的东西
 	const sections: RenderSection[] = [
-		{ title: "提示词", items: promptItems },
-		{ title: "技能", items: skillItems },
+		{ title: "Context", items: contextItems },
+		{ title: "Skills", items: skillItems },
 		{ title: "MCP", items: mcpItems },
-		{ title: "上下文", items: contextItems },
-		{ title: "系统", items: systemItems },
-		{ title: "工具", items: toolItems },
-		{ title: "扩展", items: extensionItems },
+		{ title: "Tools", items: toolItems },
+		{ title: "Extensions", items: extensionItems },
 	];
 
 	const items: RenderItem[] = sections.flatMap((section) => section.items);
+	/** items[i] 在 lines 里的行号，用来把选中项滚进可视区 */
+	const itemLines: number[] = [];
 	const lines: string[] = [...renderHeader(theme, options.width), ""];
 	if (options.width !== undefined) lines.push(paint("dim", "─".repeat(Math.max(8, Math.min(width, 40)))));
 	lines.push("");
-	lines.push(paint("accent", "◆ 已加载资源"));
+	lines.push(paint("accent", "◆ Loaded Resources"));
 
 	let index = 0;
 	sections.forEach((section, sectionIndex) => {
 		if (sectionIndex > 0) lines.push("");
 		lines.push(paint("accent", `${section.title} ${paint("dim", `(${section.items.length})`)}`));
 		if (section.items.length === 0) {
-			lines.push(paint("dim", "  —"));
+			// 空分区只留标题 + (0)：能看出“这一类加载了但为空”，不占额外行、不写会被截断的路径
 			return;
 		}
 		for (const item of section.items) {
+			itemLines[index] = lines.length;
 			const active = Boolean(nav?.active && nav.cursor === index);
 			const mark =
 				item.mark === "ok" ? `${paint("success", "✓")} ` : item.mark === "bad" ? `${paint("error", "✗")} ` : "";
@@ -771,6 +727,18 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 	}
 
 	if (maxLines !== undefined && lines.length > maxLines) {
+		// 导航中要跟着光标滚：否则选中项掉到屏幕外，↑↓ 就像没反应
+		if (nav?.active && items.length > 0) {
+			const room = Math.max(1, maxLines - 2);
+			const focus = itemLines[nav.cursor] ?? 0;
+			const start = Math.max(0, Math.min(focus - Math.floor(room / 2), lines.length - room));
+			const out: string[] = [];
+			if (start > 0) out.push(paint("dim", `… 上面还有 ${start} 行`));
+			out.push(...lines.slice(start, start + room));
+			const below = lines.length - start - room;
+			if (below > 0) out.push(paint("dim", `… 还有 ${below} 行`));
+			return { lines: out, items };
+		}
 		const kept = Math.max(1, maxLines - 1);
 		return { lines: [...lines.slice(0, kept), paint("dim", `… 还有 ${lines.length - kept} 行`)], items };
 	}
@@ -1097,7 +1065,7 @@ export default function (pi: ExtensionAPI) {
 	const refresh = (ctx: ExtensionContext, initial = false): void => {
 		try {
 			sessionCwd = ctx.cwd;
-			snap = collect(pi, ctx, snap);
+			snap = collect(pi, ctx);
 		} catch (error) {
 			snap = { ...snap, error: `collect: ${(error as Error).message}` };
 		}
@@ -1124,9 +1092,11 @@ export default function (pi: ExtensionAPI) {
 		repaint();
 	};
 
+	/** 按一下 ← 就停在面板上：接管键盘，并把选择停在第一个条目（只是选中，不打开详情） */
 	const enterNav = (): void => {
 		if (mode === "off" || nav.active || navItems.length === 0) return;
 		nav.active = true;
+		nav.cursor = 0;
 		repaint();
 	};
 
@@ -1151,30 +1121,68 @@ export default function (pi: ExtensionAPI) {
 	const openDetail = async (ctx: ExtensionContext, item: RenderItem | undefined): Promise<void> => {
 		if (!item || ctx.mode !== "tui" || detailOpen) return;
 		detailOpen = true;
-		const lines = item.detail();
 		try {
 			await ctx.ui.custom<void>(
 				(tui, theme, keybindings, done) => {
 					let offset = 0;
-					// 浮层最高占 80% 行，去掉标题、两条分隔线、提示行，剩下的才是正文
+					let lines: string[] = [];
+					let wrappedAt = -1;
+					/** 按浮层内宽重新折行（说明这类长文本需要知道可用宽度） */
+					const relayout = (inner: number): void => {
+						if (inner === wrappedAt) return;
+						wrappedAt = inner;
+						try {
+							lines = item.detail(inner);
+						} catch (error) {
+							lines = [`详情生成失败：${(error as Error).message}`];
+						}
+						const max = Math.max(0, lines.length - 1);
+						offset = Math.min(offset, max);
+					};
+					// 浮层最高占 80% 行，去掉边框、标题行、两条分隔线、提示行，剩下的才是正文
 					const viewport = (): number =>
-						Math.max(4, Math.min(lines.length, Math.floor((tui.terminal?.rows ?? 24) * 0.8) - 6));
+						Math.max(4, Math.min(lines.length, Math.floor((tui.terminal?.rows ?? 24) * 0.8) - 8));
 					return {
 						render(width: number): string[] {
 							const paint = paintWith(theme);
-							const inner = Math.max(16, width - 4);
-							const body = lines.slice(offset, offset + viewport());
+							const boxWidth = Math.max(24, width);
+							const inner = Math.max(10, boxWidth - 4);
+							relayout(inner);
+							// 铺一层不透明的底：浮层和终端黑底同色会糊成一片，有底色才看得出是“浮在上面”
+							const surface = (line: string): string => {
+								try {
+									return typeof theme.bg === "function" ? theme.bg("toolPendingBg", line) : line;
+								} catch {
+									// 主题里没这个底色 token 也别拖垮渲染，退回无底色；边框仍然把浮层和背景分开
+									return line;
+								}
+							};
+							// 边框跟正文同色（主题里 text 通常是终端默认前景色），不另外引入一种颜色
+							const edge = (text: string): string => paint("text", text);
+							const rule = (left: string, right: string): string =>
+								surface(`${edge(left)}${edge("─".repeat(Math.max(0, boxWidth - 2)))}${edge(right)}`);
+
+							// 标题行：左对齐名称，右上角放角标（技能就是调用次数）
+							const cornerText = truncateToWidth(item.corner?.() ?? "", Math.max(0, Math.floor(inner * 0.4)), "…");
+							const cornerWidth = visibleWidth(cornerText);
+							const head = truncateToWidth(item.label, Math.max(4, inner - cornerWidth - 2), "…");
+							const gap = Math.max(1, inner - visibleWidth(head) - cornerWidth - 1);
+							const header = `${paint("accent", head)}${paint("dim", " ".repeat(gap) + cornerText)} `;
+
 							const out: string[] = [
-								paint("accent", truncateToWidth(`◆ ${item.label}`, inner, "…")),
-								paint("dim", "─".repeat(inner)),
-								...body.map((line) => truncateToWidth(line, inner, "…")),
+								rule("┌", "┐"),
+								surface(`${edge("│")} ${padTo(header, inner)} ${edge("│")}`),
+								rule("├", "┤"),
 							];
+							for (const line of lines.slice(offset, offset + viewport())) {
+								out.push(surface(`${edge("│")} ${padTo(truncateToWidth(line, inner, "…"), inner)} ${edge("│")}`));
+							}
 							const more = lines.length > offset + viewport();
 							const hint = more ? "↑↓ 滚动 · ⏎/esc 关闭（还有内容）" : "⏎/esc 关闭";
-							out.push(paint("dim", "─".repeat(inner)));
-							out.push(paint("dim", hint));
-							// 外框留左右各一列空白，避免贴死终端边缘
-							return out.map((line) => ` ${line}`);
+							out.push(rule("├", "┤"));
+							out.push(surface(`${edge("│")} ${paint("dim", padTo(hint, inner))} ${edge("│")}`));
+							out.push(rule("└", "┘"));
+							return out;
 						},
 						handleInput(data: string): void {
 							if (matchesKey(data, "up") || data === "k") offset = Math.max(0, offset - 1);
@@ -1225,6 +1233,8 @@ export default function (pi: ExtensionAPI) {
 		return (data: string): { consume?: boolean } | undefined => {
 			try {
 				if (mode === "off" || detailOpen) return undefined;
+				// 松开按键不是一次新按键：不当作导航输入（pi 自己会给聚焦组件过滤掉）
+				if (isReleaseEvent(data)) return undefined;
 				navTui = tui;
 
 				if (nav.active) {
@@ -1240,7 +1250,9 @@ export default function (pi: ExtensionAPI) {
 						void openDetail(ctx, navItems[nav.cursor]);
 						return { consume: true };
 					}
-					if (matchesKey(data, "escape") || matchesKey(data, "right") || matchesKey(data, "left")) {
+					// ← 在面板里保持停留（否则连按/按住会来回进出闪烁）；退出用 esc 或 →
+					if (matchesKey(data, "left")) return { consume: true };
+					if (matchesKey(data, "escape") || matchesKey(data, "right")) {
 						exitNav();
 						return { consume: true };
 					}
@@ -1421,22 +1433,6 @@ export default function (pi: ExtensionAPI) {
 		repaint();
 	});
 
-	pi.on("before_agent_start", async (event, _ctx) => {
-		try {
-			// 系统提示词每次开始新的一轮都会重建，顺便取一下结构
-			const prompt = event.systemPrompt ?? "";
-			const sections = prompt
-				.split("\n")
-				.map((line) => /^#{1,2} (.+?)\s*$/.exec(line)?.[1])
-				.filter((heading): heading is string => Boolean(heading))
-				.slice(0, 8);
-			snap = { ...snap, promptChars: prompt.length, promptSections: sections };
-			repaint();
-		} catch {
-			// 忽略
-		}
-	});
-
 	pi.on("session_shutdown", async () => {
 		unsubscribeInput?.();
 		unsubscribeInput = undefined;
@@ -1452,10 +1448,18 @@ export default function (pi: ExtensionAPI) {
 			const want = (args ?? "").trim().toLowerCase();
 
 			if (!want) {
-				ctx.ui.notify(
-					`resources-panel: ${mode} · 栏宽 ${panelWidth} 列 · ${snap.extensions.length} 个扩展 · ${snap.skills.length} 个技能`,
-					"info",
-				);
+				// 空分区该往哪放文件：只在 /panel 里给（栏里写会被截断，也长期占地方）
+				const empty: string[] = [];
+				const where = (label: string, path: string) => `${label}（放 ${path}）`;
+				if (snap.contextFiles.length === 0)
+					empty.push(where("Context", shortPath(join(getAgentDir(), "AGENTS.md"), sessionCwd)));
+				if (snap.skills.length === 0)
+					empty.push(where("Skills", `${shortPath(join(getAgentDir(), "skills"), sessionCwd)}/<name>/SKILL.md`));
+				if (snap.mcp.length === 0) empty.push(where("MCP", shortPath(join(getAgentDir(), "mcp.json"), sessionCwd)));
+				if (snap.extensions.length === 0)
+					empty.push(where("Extensions", shortPath(join(getAgentDir(), "extensions"), sessionCwd)));
+				const summary = `resources-panel: ${mode} · 栏宽 ${panelWidth} 列 · ${snap.extensions.length} 个扩展 · ${snap.skills.length} 个技能`;
+				ctx.ui.notify(empty.length ? `${summary}\n空分区：${empty.join(" · ")}` : summary, "info");
 				return;
 			}
 			if (want === "refresh") {
