@@ -3,12 +3,15 @@
  *
  * 面板顶部是 pi 的 logo 与版本号，下面按分区列资源（分区名统一英文）：
  *   Context   AGENTS.md·CLAUDE.md（含祖先目录），带大小
- *   Skills    左：技能名  右：调用次数（见下方「技能缓存」）
- *   MCP       docs ✓ 3 tools · stdio / jira ✗ 0 tools · http
+ *   Skills    一行一个技能；本次会话加载过的行首打 *，未加载的变暗，右侧不再显示调用次数
+ *   MCP       已连接的服务器行首打 *，未连接的变暗：* docs 3 tools · stdio / jira 0 tools · http
  *   Tools     当前激活的工具名，右侧标注来源（core / extension / mcp）
  *   Extensions 当前加载的 extension（user / project / package / cli）
  *
- * 所有分区都是「左对齐名称 + 右对齐说明」的同一套列线，说明不再落到下一行。
+ * 行首 * = 本次会话已加载（Skills）/ 已连接（MCP）。未加载项在 Skills / MCP 里变暗，
+ * accent 只留给导航光标（▸），状态不靠主题色表达。
+ *
+ * 各分区都是「左对齐名称 + 右对齐说明」的同一套列线，说明不再落到下一行。
  *
  * 技能缓存（build 用 token，用的时候不用 token）：
  *   技能第一次被 /skill:name 或 read 命中时正常注入完整指令，并记录≈token 成本；
@@ -508,7 +511,10 @@ function collect(pi: ExtensionAPI, ctx: ExtensionContext): Snapshot {
 interface RenderItem {
 	label: string;
 	note?: string;
-	mark?: "ok" | "bad";
+	/** 已加载/已连接：行首打 *，不占主题色（accent 只给光标） */
+	emphasis?: boolean;
+	/** 未加载/未连接：变暗，和打了 * 的行形成明暗反差 */
+	quiet?: boolean;
 	/** 详情浮层右上角的角标（默认不显示） */
 	corner?: () => string | undefined;
 	/** 进入详情（Enter）时展示的内容；width 是浮层内部可用宽度，用来折行 */
@@ -589,6 +595,8 @@ interface PanelOptions {
 	width?: number;
 	maxLines?: number;
 	nav?: NavState;
+	/** 本次会话已加载（调用过）的技能名，用于在行首打 * */
+	loadedSkills?: ReadonlySet<string>;
 }
 
 interface PanelModel {
@@ -604,15 +612,17 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 	const { maxLines, nav } = options;
 	const width = options.width ?? FALLBACK_WIDTH;
 	const paint = paintWith(theme);
+	const loadedSkills = options.loadedSkills ?? new Set<string>();
 
-	// 技能：左边名字，右边调用次数；已被缓存过的技能用 ✓ 标出来
+	// 技能：一行一个，不再显示调用次数；本次会话加载过的行首打 *，未加载的变暗
 	const skillItems: RenderItem[] = snap.skills.map((skill) => {
 		const stat = stats[skill.name];
 		const calls = stat?.calls ?? 0;
+		const loaded = loadedSkills.has(skill.name);
 		return {
 			label: skill.name,
-			note: `${calls}×`,
-			mark: calls > 0 ? "ok" : undefined,
+			emphasis: loaded,
+			quiet: !loaded,
 			// 角落只放一句话：调用次数
 			corner: () => `${calls} 次调用`,
 			detail: (width) => {
@@ -631,7 +641,9 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 
 	const mcpItems: RenderItem[] = snap.mcp.map((server) => ({
 		label: server.name,
-		mark: server.connected ? "ok" : "bad",
+		// 和 Skills 同一套：连上的打 *，没连上的变暗
+		emphasis: server.connected,
+		quiet: !server.connected,
 		note: `${server.tools} tools · ${server.transport}`,
 		corner: () => `${server.tools} tools`,
 		detail: () => [
@@ -706,10 +718,12 @@ function buildPanel(theme: Theme, snap: Snapshot, cwd: string, stats: SkillStats
 		for (const item of section.items) {
 			itemLines[index] = lines.length;
 			const active = Boolean(nav?.active && nav.cursor === index);
-			const mark =
-				item.mark === "ok" ? `${paint("success", "✓")} ` : item.mark === "bad" ? `${paint("error", "✗")} ` : "";
+			// 行首 * = 本次会话已加载（Skills）/ 已连接（MCP）；未加载的星号位也占位，名字才能对齐
 			const marker = active ? `${paint("accent", "▸")} ` : "  ";
-			const head = `${marker}${mark}${item.label}`;
+			const mark = item.emphasis ? "* " : "  ";
+			const label = active ? item.label : item.quiet ? paint("dim", item.label) : item.label;
+			const head = `${marker}${mark}${label}`;
+			// accent 只给光标：加载/连接状态靠 * 和明暗，不抢选中色
 			lines.push(alignRow(theme, head, item.note, width, active));
 			index += 1;
 		}
@@ -867,6 +881,8 @@ export default function (pi: ExtensionAPI) {
 
 	// 本会话已经完整注入过指令的技能（key = SKILL.md 的 realpath）
 	const delivered = new Set<string>();
+	// 本次会话已加载的技能名：面板里对应那一行行首打 *
+	const loadedThisSession = new Set<string>();
 	// 记录"重复读 SKILL.md"的调用，result 阶段把它们换成指针，省 token
 	const repeatReads = new Map<string, SkillEntry>();
 
@@ -884,7 +900,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const buildModel = (theme: Theme, width: number | undefined, maxLines?: number): PanelModel => {
-		const model = buildPanel(theme, snap, sessionCwd, stats, { width, maxLines, nav });
+		const model = buildPanel(theme, snap, sessionCwd, stats, { width, maxLines, nav, loadedSkills: loadedThisSession });
 		navItems = model.items;
 		const count = model.items.length;
 		if (count === 0) nav.cursor = 0;
@@ -1305,6 +1321,7 @@ export default function (pi: ExtensionAPI) {
 			panelWidth = state.width;
 			stats = loadStats();
 			delivered.clear();
+			loadedThisSession.clear();
 			repeatReads.clear();
 			nav.active = false;
 			nav.cursor = 0;
@@ -1354,7 +1371,9 @@ export default function (pi: ExtensionAPI) {
 			if (!delivered.has(key)) {
 				// 首次：放行，让 pi 正常把完整指令注入上下文
 				delivered.add(key);
+				loadedThisSession.add(skill.name);
 				bumpSkill(skill, 0);
+				repaint();
 				return undefined;
 			}
 
@@ -1391,6 +1410,7 @@ export default function (pi: ExtensionAPI) {
 
 			if (!delivered.has(key)) {
 				delivered.add(key);
+				loadedThisSession.add(skill.name);
 				bumpSkill(skill, 0);
 				repaint();
 				return undefined;
@@ -1428,6 +1448,7 @@ export default function (pi: ExtensionAPI) {
 	// 压缩之后上文的技能全文可能已经被裁掉 → 缓存失效，下次重新注入
 	pi.on("session_compact", async () => {
 		delivered.clear();
+		loadedThisSession.clear();
 		repeatReads.clear();
 		repaint();
 	});
@@ -1470,6 +1491,7 @@ export default function (pi: ExtensionAPI) {
 				stats = {};
 				saveStats(stats);
 				delivered.clear();
+				loadedThisSession.clear();
 				repeatReads.clear();
 				repaint();
 				ctx.ui.notify("技能统计与缓存已清空", "info");

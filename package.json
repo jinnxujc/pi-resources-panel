@@ -1,7 +1,7 @@
 {
   "name": "pi-resources-panel",
-  "version": "0.2.1",
-  "description": "Resident panel that shows the resources loaded in the current Pi session (prompts, skills with call counts and token caching, MCP servers, context files, system prompts, tools, extensions).",
+  "version": "0.2.2",
+  "description": "Resident panel that shows the resources loaded in the current Pi session (prompts, skills highlighted when loaded, with token caching, MCP servers, context files, system prompts, tools, extensions).",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -9,6 +9,15 @@
     "tui"
   ],
   "license": "MIT",
+  "author": "jinnxujc",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jinnxujc/pi-resources-panel.git"
+  },
+  "homepage": "https://github.com/jinnxujc/pi-resources-panel#readme",
+  "bugs": {
+    "url": "https://github.com/jinnxujc/pi-resources-panel/issues"
+  },
   "pi": {
     "extensions": [
       "./extensions/resources-panel.ts"
